@@ -3897,10 +3897,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const recovered = new Set<RunId>();
     if (held.some(hasRestartHold) && !(yield* awaitsRestartContinuation(latest))) {
-      // A turn that lost background work still needs its separate continuation.
       let source = latest.restartCancelledBackgroundWork?.length
         ? latest.restartContinuationOfRunId
-        : (restartQueueSource(latest, held) ?? latest.usageLimitContinuationOfRunId);
+        : restartQueueSource(latest, held);
+      // Only lost work the agent was waiting for interrupts a successful quota retry.
+      if (runOutcome(latest) === "completed") source ??= latest.usageLimitContinuationOfRunId;
       while (source !== undefined && !recovered.has(source)) {
         recovered.add(source);
         if (source === latest.id) break;
