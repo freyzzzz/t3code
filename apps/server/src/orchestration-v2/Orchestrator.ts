@@ -3900,11 +3900,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // A turn that lost background work still needs its separate continuation.
       let source = latest.restartCancelledBackgroundWork?.length
         ? latest.restartContinuationOfRunId
-        : restartQueueSource(latest, held);
+        : (restartQueueSource(latest, held) ?? latest.usageLimitContinuationOfRunId);
       while (source !== undefined && !recovered.has(source)) {
         recovered.add(source);
         if (source === latest.id) break;
-        source = (yield* projectionStore.getRun(threadId, source))?.restartContinuationOfRunId;
+        const previous = yield* projectionStore.getRun(threadId, source);
+        source = previous?.restartContinuationOfRunId ?? previous?.usageLimitContinuationOfRunId;
       }
     }
     const released = held.filter((run) =>
@@ -19550,7 +19551,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               const latest = latestExecutedRun(runs);
               if (
                 latest?.status === "completed" &&
-                (restartQueueSource(latest, runs) !== undefined || runs.some(isReleasedRestartRun))
+                (restartQueueSource(latest, runs) !== undefined ||
+                  latest.usageLimitContinuationOfRunId !== undefined ||
+                  runs.some(isReleasedRestartRun))
               )
                 yield* handleRunUpdate(latest);
             }),
