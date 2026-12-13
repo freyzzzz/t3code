@@ -1784,6 +1784,10 @@ it.effect("keeps the first message from starting during blocking worktree setup"
       };
       const refused = yield* launches.launch(prompt).pipe(Effect.flip);
       assert.deepInclude(refused, { _tag: "ThreadLaunchRefusedError", reason: "preparing" });
+      // The original draft has its own empty receipt. Its first message must remain retryable.
+      const original = { ...draft, initialMessage: prompt.initialMessage };
+      const held = yield* launches.launch(original).pipe(Effect.flip);
+      assert.deepInclude(held, { _tag: "ThreadLaunchRefusedError", reason: "preparing" });
       const send = (attempt: string) =>
         threads.sendToThread({
           commandId: CommandId.make(`command:launch:empty-worktree:${attempt}`),
@@ -1802,11 +1806,11 @@ it.effect("keeps the first message from starting during blocking worktree setup"
       const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
       yield* Deferred.succeed(finishSetup, undefined);
       yield* tracker.awaitWorkspaceRelease(threadId);
-      const started = yield* launches.launch(prompt);
+      const started = yield* launches.launch(original);
       assert.isFalse(started.resumed);
       assert.equal(started.projection.runs[0]?.status, "starting");
       yield* send("after-setup");
-      const replay = yield* launches.launch(prompt);
+      const replay = yield* launches.launch(original);
       assert.lengthOf(replay.projection.runs, 2);
       assert.isTrue(replay.resumed);
       assert.equal(replay.sequence, started.sequence);
@@ -1858,6 +1862,16 @@ it.effect("finishes an empty worktree launch retried after a server restart", ()
       const launches = yield* ThreadLaunch.ThreadLaunchService;
       const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
       const threads = yield* ThreadManagement.ThreadManagementService;
+      // This server has no local hold. A different launch still cannot start on the bound path.
+      const competing = yield* launches
+        .launch({
+          ...input,
+          commandId: CommandId.make("another-launch"),
+          reuseExistingThread: true,
+          initialMessage: { text: "First", attachments: [] },
+        })
+        .pipe(Effect.flip);
+      assert.deepInclude(competing, { _tag: "ThreadLaunchRefusedError", reason: "preparing" });
       const retry = yield* launches.launch(input);
       assert.equal(retry.threadId, input.threadId);
       yield* tracker.awaitWorkspaceRelease(retry.threadId);
