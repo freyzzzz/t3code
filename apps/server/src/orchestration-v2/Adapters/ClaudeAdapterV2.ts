@@ -13,6 +13,7 @@ import {
   formatSearchToolLabel,
 } from "@t3tools/shared/toolActivity";
 import { field, text } from "../unknownField.ts";
+import { workflowTranscriptPrefix } from "../workflowTranscriptIdentity.ts";
 import { mergeWorkflowAgentMetadata, type WorkflowAgentMetadata } from "../workflowAgentAnswers.ts";
 import {
   initialWorkflowAgentTranscriptCursor,
@@ -119,7 +120,9 @@ import {
   defaultInstanceIdForDriver,
   isCompactionCommandMessage,
   parseGoalCommand,
-  type MessageId,
+  MessageId,
+  NodeId,
+  TurnItemId,
   mcpServerVariableRecord,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
@@ -6270,6 +6273,7 @@ interface ClaudeLiveQueryContext {
 }
 
 interface ActiveClaudeToolCall {
+  readonly idPrefix: string;
   readonly nativeItemId: string;
   readonly toolName: string;
   readonly classification: ClaudeToolClassification;
@@ -6284,6 +6288,7 @@ interface ActiveClaudeToolCall {
 }
 
 interface ClaudeSubagentProjectionTarget {
+  readonly idPrefix: string;
   readonly childThreadId: ThreadId;
   readonly childRootNodeId: OrchestrationV2ExecutionNode["id"];
   readonly nextOrdinal: () => number;
@@ -8697,7 +8702,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             : { model: input.context.executedModel }),
         });
 
+        const transcriptItemId = (nativeItemId: string, prefix: string) => {
+          const id = idAllocator.derive.turnItemFromProviderItem({
+            driver: CLAUDE_PROVIDER,
+            nativeItemId,
+          });
+          return prefix ? TurnItemId.make(prefix + id) : id;
+        };
+
         const buildToolCallArtifacts = (input: {
+          readonly idPrefix: string;
           readonly context: ActiveClaudeTurnContext | null;
           readonly nativeItemId: string;
           readonly toolName: string;
@@ -8719,14 +8733,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly toolNonExecutionKind?: string;
         }) => {
           const completedAt = input.status === "running" ? null : input.updatedAt;
-          const nodeId = idAllocator.derive.nodeFromProviderItem({
-            driver: CLAUDE_PROVIDER,
-            nativeItemId: input.nativeItemId,
-          });
-          const turnItemId = idAllocator.derive.turnItemFromProviderItem({
-            driver: CLAUDE_PROVIDER,
-            nativeItemId: input.nativeItemId,
-          });
+          const ref = { driver: CLAUDE_PROVIDER, nativeItemId: input.nativeItemId };
+          const baseNodeId = idAllocator.derive.nodeFromProviderItem(ref);
+          const nodeId = input.idPrefix ? NodeId.make(input.idPrefix + baseNodeId) : baseNodeId;
+          const turnItemId = transcriptItemId(input.nativeItemId, input.idPrefix);
           const nativeItemRef = {
             driver: CLAUDE_PROVIDER,
             nativeId: input.nativeItemId,
@@ -9033,6 +9043,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         });
 
         const emitSubagentConversationMessage = Effect.fnUntraced(function* (input: {
+          readonly idPrefix?: string;
           readonly nativeItemId: string;
           readonly threadId: ThreadId;
           readonly senderThreadId?: ThreadId;
@@ -9043,15 +9054,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly ordinal: number;
           readonly now: DateTime.Utc;
         }) {
+          const ref = { driver: CLAUDE_PROVIDER, nativeItemId: input.nativeItemId };
+          const messageId = idAllocator.derive.messageFromProviderItem(ref);
           const artifacts = makeSubagentConversationArtifacts({
-            messageId: idAllocator.derive.messageFromProviderItem({
-              driver: CLAUDE_PROVIDER,
-              nativeItemId: input.nativeItemId,
-            }),
-            turnItemId: idAllocator.derive.turnItemFromProviderItem({
-              driver: CLAUDE_PROVIDER,
-              nativeItemId: input.nativeItemId,
-            }),
+            messageId: input.idPrefix ? MessageId.make(input.idPrefix + messageId) : messageId,
+            turnItemId: transcriptItemId(input.nativeItemId, input.idPrefix ?? ""),
             threadId: input.threadId,
             ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
             rootNodeId: input.rootNodeId,
@@ -9265,6 +9272,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const toolCalls = previous?.toolCalls ?? new Map<string, ActiveClaudeToolCall>();
             let nextItemOrdinal = previous?.nextItemOrdinal ?? 100;
             const target: ClaudeSubagentProjectionTarget = {
+              idPrefix: workflowTranscriptPrefix(childThreadId),
               childThreadId,
               childRootNodeId,
               nextOrdinal: () => ++nextItemOrdinal,
@@ -10237,6 +10245,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const updatedAt = yield* DateTime.now;
             yield* emitToolCallArtifacts(
               buildToolCallArtifacts({
+                idPrefix: presented.idPrefix,
                 context: input.context,
                 nativeItemId: presented.nativeItemId,
                 toolName: presented.toolName,
@@ -10282,6 +10291,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         });
 
         const startToolCall = Effect.fnUntraced(function* (input: {
+          readonly idPrefix?: string;
           readonly context: ActiveClaudeTurnContext | null;
           readonly nativeItemId: string;
           readonly toolName: string;
@@ -10295,6 +10305,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly registry: Map<string, ActiveClaudeToolCall>;
         }) {
           const toolCall: ActiveClaudeToolCall = {
+            idPrefix: input.idPrefix ?? "",
             nativeItemId: input.nativeItemId,
             toolName: input.toolName,
             classification: classifyClaudeNativeTool(input.toolName),
@@ -10310,6 +10321,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           input.registry.set(input.nativeItemId, toolCall);
           yield* emitToolCallArtifacts(
             buildToolCallArtifacts({
+              idPrefix: toolCall.idPrefix,
               context: input.context,
               nativeItemId: toolCall.nativeItemId,
               toolName: toolCall.toolName,
@@ -10330,9 +10342,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           return toolCall;
         });
 
+        const subagentTranscriptPrefix = (subagent: ActiveClaudeSubagent) =>
+          subagent.nativeTaskType === CLAUDE_WORKFLOW_TASK_TYPE ||
+          subagent.task.workflow !== undefined
+            ? workflowTranscriptPrefix(subagent.childThreadId)
+            : "";
+
         const subagentProjectionTarget = (
           subagent: ActiveClaudeSubagent,
         ): ClaudeSubagentProjectionTarget => ({
+          idPrefix: subagentTranscriptPrefix(subagent),
           childThreadId: subagent.childThreadId,
           childRootNodeId: subagent.childRootNodeId,
           nextOrdinal: () => ++subagent.nextChildItemOrdinal,
@@ -10357,6 +10376,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             rootNodeId: target.childRootNodeId,
             ordinal: target.nextOrdinal(),
             registry: target.toolCalls,
+            idPrefix: target.idPrefix,
           });
 
         const liveQueryForThread = Effect.fn("ClaudeAdapterV2.liveQueryForThread")(function* (
@@ -10530,6 +10550,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* stopTaskOutputTail(toolCall.nativeItemId);
           yield* emitToolCallArtifacts(
             buildToolCallArtifacts({
+              idPrefix: toolCall.idPrefix,
               context: input.context,
               nativeItemId: toolCall.nativeItemId,
               toolName: toolCall.toolName,
@@ -10572,10 +10593,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               type: "turn_item.updated",
               driver: CLAUDE_PROVIDER,
               turnItem: {
-                id: idAllocator.derive.turnItemFromProviderItem({
-                  driver: CLAUDE_PROVIDER,
-                  nativeItemId,
-                }),
+                id: transcriptItemId(nativeItemId, target.idPrefix),
                 threadId: target.childThreadId,
                 runId: null,
                 nodeId: target.childRootNodeId,
@@ -10655,6 +10673,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (assistantText.length === 0) return false;
           yield* emitSubagentConversationMessage({
             nativeItemId: line.uuid,
+            idPrefix: target.idPrefix,
             threadId: target.childThreadId,
             rootNodeId: target.childRootNodeId,
             role: "assistant",
@@ -11044,6 +11063,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             yield* stopTaskOutputTail(toolCall.nativeItemId);
             yield* emitToolCallArtifacts(
               buildToolCallArtifacts({
+                idPrefix: toolCall.idPrefix,
                 context: input.context,
                 nativeItemId: toolCall.nativeItemId,
                 toolName: toolCall.toolName,
@@ -12282,10 +12302,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (launch === undefined || command === undefined) return {};
           return {
             command,
-            itemId: idAllocator.derive.turnItemFromProviderItem({
-              driver: CLAUDE_PROVIDER,
-              nativeItemId: launch.nativeItemId,
-            }),
+            itemId: transcriptItemId(launch.nativeItemId, launch.idPrefix),
             sourceThreadId: launch.threadId,
           };
         };
@@ -13410,10 +13427,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 tailedCall?.classification.itemType === "command_execution" &&
                 !taskOutputTails.has(tailedCall.nativeItemId)
               ) {
-                const itemId = idAllocator.derive.turnItemFromProviderItem({
-                  driver: CLAUDE_PROVIDER,
-                  nativeItemId: tailedCall.nativeItemId,
-                });
+                const itemId = transcriptItemId(tailedCall.nativeItemId, tailedCall.idPrefix);
                 const stop = yield* Deferred.make<void>();
                 const fiber = yield* tailClaudeTaskOutput({
                   root: liveQuery.taskOutputRoot,
@@ -13909,6 +13923,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             subagent.lastAssistantMessageId = nativeMessageId;
             yield* emitSubagentConversationMessage({
               nativeItemId: assistantText.nativeItemId,
+              idPrefix: subagentTranscriptPrefix(subagent),
               threadId: subagent.childThreadId,
               rootNodeId: subagent.childRootNodeId,
               role: "assistant",

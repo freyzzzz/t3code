@@ -17945,12 +17945,17 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly harness: Effect.Success<typeof makeWorkflowHarness>;
     readonly snapshotUuid: string;
     readonly state?: "queued" | "start";
+    readonly taskId?: string;
   }) {
+    const taskId = input.taskId ?? WORKFLOW_TASK_ID;
     yield* input.harness.offerAndWait(workflowToolUse);
-    yield* input.harness.offerAndWait(workflowTaskStarted);
+    yield* input.harness.offerAndWait(claudeSdkFrame({ ...workflowTaskStarted, task_id: taskId }));
     yield* input.harness.offerAndWait(workflowLaunchAck(input.harness.transcriptDir));
     yield* input.harness.offerAndWait(
-      workflowSnapshot({ uuid: input.snapshotUuid, state: input.state ?? "start" }),
+      claudeSdkFrame({
+        ...workflowSnapshot({ uuid: input.snapshotUuid, state: input.state ?? "start" }),
+        task_id: taskId,
+      }),
     );
     yield* input.harness.until(() => workflowMemberEvents(input.harness.events, 2).length === 1);
   });
@@ -18988,9 +18993,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
-  it.effect("re-reads a workflow member's transcript after a restart without new items", () =>
+  it.effect("keeps replayed transcript IDs stable per workflow member and coordinator", () =>
     Effect.gen(function* () {
-      const runOnce = Effect.fnUntraced(function* (attemptId: string) {
+      const runOnce = Effect.fnUntraced(function* (attemptId: string, taskId = WORKFLOW_TASK_ID) {
         const harness = yield* makeWorkflowHarness;
         NodeFS.writeFileSync(
           NodePath.join(harness.transcriptDir, "agent-a1.jsonl"),
@@ -19006,26 +19011,58 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             attachments: [],
           }),
         );
-        yield* launchWorkflow({ harness, snapshotUuid: "00000000-0000-4000-8000-000000001380" });
-        const threadId = workflowMemberEvents(harness.events, 1)[0]?.subagent.childThreadId;
+        yield* launchWorkflow({
+          harness,
+          taskId,
+          snapshotUuid: "00000000-0000-4000-8000-000000001380",
+        });
+        const member = workflowMemberEvents(harness.events, 1)[0]?.subagent;
+        const threadId = member?.childThreadId;
+        for (const frame of makeSubagentAssistantFrames({
+          parentToolUseId: WORKFLOW_TOOL_USE_ID,
+          uuid: "line-reply",
+          text: "Coordinator reply",
+        })) {
+          yield* harness.offerAndWait(frame);
+        }
         yield* Queue.offer(
           harness.sdkMessages,
           makeResultFrame({ uuid: "00000000-0000-4000-8000-000000001381", result: "Done." }),
         );
         yield* Queue.take(harness.terminalReceipts);
-        assert.deepEqual(latestMemberThreadItems(harness.events, threadId).map(describeItem), [
+        assert.ok(threadId);
+        const items = latestMemberThreadItems(harness.events, threadId);
+        assert.deepEqual(items.map(describeItem), [
           "user_message",
           "reasoning: List the files first.",
           "command completed: README.md",
           "assistant_message",
         ]);
-        return new Set(memberThreadItems(harness.events, threadId).map((item) => item.id));
+        assert.deepEqual(
+          items.slice(1).map((item) => item.nativeItemRef?.nativeId),
+          ["line-thinking:thinking:0", "toolu_a1_ls", "line-reply"],
+        );
+        const ids = new Set<string>(items.map((item) => item.id));
+        for (const event of harness.events) {
+          if (event.type === "node.updated" && event.node.threadId === threadId)
+            ids.add(event.node.id);
+          if (event.type === "message.updated" && event.message.threadId === threadId)
+            ids.add(event.message.id);
+        }
+        const coordinator = threadMessages(harness.events, member?.threadId).at(-1)?.message;
+        assert.ok(coordinator);
+        assert.equal(coordinator.text, "Coordinator reply");
+        ids.add(coordinator.id);
+        assert.equal(ids.size, 9);
+        return { threadId, ids };
       });
       const before = yield* runOnce("attempt-claude-workflow-before-restart");
       const after = yield* runOnce("attempt-claude-workflow-after-restart");
-      assert.isAtLeast(before.size, 4);
+      assert.deepEqual(after, before);
+      const replay = yield* runOnce("attempt-claude-workflow-resume", "another-coordinator");
+      assert.notEqual(replay.threadId, before.threadId);
       assert.deepEqual(
-        [...after].filter((id) => !before.has(id)),
+        [...before.ids].filter((id) => replay.ids.has(id)),
         [],
       );
     }).pipe(Effect.provide(layerAdapterTest)),

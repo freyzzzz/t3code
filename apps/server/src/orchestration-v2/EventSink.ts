@@ -41,6 +41,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import { makeWorkflowTranscriptResolver } from "./workflowTranscriptIdentity.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 class LaunchDraftChangedError extends Schema.TaggedError<LaunchDraftChangedError>()(
@@ -319,6 +320,7 @@ const layerBase: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const transcript = yield* makeWorkflowTranscriptResolver;
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
     const liveEventsByThread = yield* RcMap.make({
       lookup: (_threadId: ThreadId) =>
@@ -331,6 +333,7 @@ const layerBase: Layer.Layer<
     const publishLiveEvents =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (events: ReadonlyArray<OrchestrationV2StoredEvent>) {
+        for (const { event } of events) transcript.committed(event);
         yield* PubSub.publishAll(liveEvents, events);
         for (const [type, pubsub] of liveEventsByType) {
           yield* PubSub.publishAll(
@@ -545,8 +548,10 @@ const layerBase: Layer.Layer<
         events,
         (input) =>
           Effect.gen(function* (): Effect.fn.Return<OrchestrationV2DomainEvent, unknown> {
+            const resolving = transcript.normalize(input);
+            const resolved = resolving ? yield* resolving : input;
             const event = yield* keepNewerContextUsage(
-              yield* keepRecordedAnswer(input),
+              yield* keepRecordedAnswer(resolved),
               keepStoredContextUsage,
             );
             if (event.type !== "turn-item.updated") return event;
