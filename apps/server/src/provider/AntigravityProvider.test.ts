@@ -839,6 +839,36 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
       }),
   );
 
+  it.effect("rechecks a changed sign-in when the previous quota read finishes", () =>
+    Effect.gen(function* () {
+      const limits = (usedPercent: number): ServerProviderUsageLimits => ({
+        checkedAt: "2026-10-09T12:00:00.000Z",
+        windows: [{ id: "gemini-weekly", kind: "weekly", label: "Weekly", usedPercent }],
+      });
+      const reading = yield* Deferred.make<void>();
+      const previous = yield* Deferred.make<ServerProviderUsageLimits>();
+      let email = "alice@example.com";
+      const harness = yield* makeHarness({
+        readAccountEmail: Effect.sync(() => email),
+        probeUsage: Effect.suspend(() =>
+          email === "alice@example.com"
+            ? Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(previous)))
+            : Effect.succeed(limits(60)),
+        ),
+      });
+      yield* harness.initialize;
+      yield* Deferred.await(reading);
+      const cleared = yield* harness.nextPublish((s) => s.auth.email === "bob@example.com");
+      const updated = yield* harness.nextPublish(
+        (s) => s.auth.email === "bob@example.com" && !!s.usageLimits,
+      );
+      email = "bob@example.com";
+      yield* Deferred.succeed(previous, limits(30));
+      expect((yield* cleared)?.usageLimits).toBeUndefined();
+      expect((yield* updated)?.usageLimits).toEqual(limits(60));
+    }),
+  );
+
   it.effect("never publishes unknown account windows under a new address", () =>
     Effect.gen(function* () {
       const limits: ServerProviderUsageLimits = {
@@ -873,7 +903,7 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
     }),
   );
 
-  it.effect("only a user's limits refresh starts a quota read inside the interval", () =>
+  it.effect("a user's refresh retries unsupported limits and keeps the automatic interval", () =>
     Effect.gen(function* () {
       const limits = (usedPercent: number) =>
         ({
@@ -882,7 +912,11 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         }) satisfies ServerProviderUsageLimits;
       const reads = yield* Ref.make(0);
       const usage = yield* Ref.make<Effect.Effect<ServerProviderUsageLimits>>(
-        Effect.succeed(limits(99)),
+        Effect.succeed({
+          checkedAt: "2026-10-09T12:00:00.000Z",
+          windows: [],
+          unavailable: { reason: "unsupported" },
+        }),
       );
       const harness = yield* makeHarness({
         probeUsage: Ref.update(reads, (count) => count + 1).pipe(
@@ -892,7 +926,7 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
       });
       const published = yield* harness.nextPublish((snapshot) => !!snapshot.usageLimits);
       yield* harness.initialize;
-      expect((yield* published)?.usageLimits).toEqual(limits(99));
+      expect((yield* published)?.usageLimits?.unavailable?.reason).toBe("unsupported");
       yield* Ref.set(harness.probe, Effect.succeed(initializeResult));
       const refreshUsage = harness.provider.snapshot.refreshUsage!;
       // A read is forked, so each check yields to let one start.

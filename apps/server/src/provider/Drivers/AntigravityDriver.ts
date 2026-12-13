@@ -2,6 +2,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   AntigravitySettings,
+  defaultInstanceIdForDriver,
   ProviderDriverKind,
   type ProviderInstallState,
   ProviderSetupError,
@@ -477,26 +478,31 @@ export const AntigravityDriver: ProviderDriver<
       .exists(path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token"))
       .pipe(Effect.orElseSucceed(() => true));
     const missingPersonalToken = auth.authMethod === "oauth-personal" && !(yield* hasProfileToken);
-    // Before file isolation, one unlocked Mac Keychain entry served every profile. Only keep
-    // using it for a single previously verified instance, until the next sign-in or sign-out.
+    const isOnlyInstance = host.settings.get.pipe(
+      Effect.map(
+        ({ providerInstances }) =>
+          !Object.entries(providerInstances).some(
+            ([id, entry]) => id !== instanceId && entry.driver === DRIVER,
+          ),
+      ),
+      Effect.orElseSucceed(() => false),
+    );
+    // The registry creates the default even when settings only list a secondary instance.
+    // Only a lone, previously verified default may keep using the shared Mac Keychain entry.
     let legacyKeychain =
       hostPlatform === "darwin" &&
+      instanceId === defaultInstanceIdForDriver(DRIVER) &&
       missingPersonalToken &&
       rememberedMetadata !== undefined &&
       cachedStatus?.auth.status === "authenticated" &&
       !cachedStatus.auth.email &&
       !processEnvironment.AGY_CLI_FORCE_FILE_TOKEN_STORAGE &&
-      (yield* host.settings.get.pipe(
-        Effect.map(
-          ({ providerInstances }) =>
-            !Object.entries(providerInstances).some(
-              ([id, entry]) => id !== instanceId && entry.driver === DRIVER,
-            ),
-        ),
-        Effect.orElseSucceed(() => false),
-      ));
+      (yield* isOnlyInstance);
     const useLegacyKeychain = Effect.gen(function* () {
-      if (legacyKeychain && (yield* hasProfileToken)) legacyKeychain = false;
+      // Adding another instance does not rebuild this driver.
+      if (legacyKeychain && ((yield* hasProfileToken) || !(yield* isOnlyInstance))) {
+        legacyKeychain = false;
+      }
       return legacyKeychain;
     });
     for (const directory of [

@@ -57,7 +57,6 @@ const HEALTH_CHECK_TIMEOUT_MS = 90_000;
 const SIGN_IN_MESSAGE = "Sign in with Google to use Antigravity.";
 const AUTH_UNCHECKED_MESSAGE =
   "Antigravity is installed. Google account access is not checked yet.";
-// Set while a finished quota read republishes, so that health check does not read again.
 // Each read launches agy, which unpacks about 1 GB, so minute-long health checks read less often.
 const USAGE_REFRESH_INTERVAL_MS = 5 * 60_000;
 /** Never relabel cached windows when an address appears, disappears or changes. */
@@ -380,7 +379,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   // fails before then would keep the previous account's windows, so reads wait for it.
   let pendingAccountClears = 0;
   const refreshUsage = Effect.fn("AntigravityProvider.refreshUsage")(function* (throttled = false) {
-    if (!options.probeUsage || (yield* PublishingUsage)) return;
+    if (!options.probeUsage) return;
     if (!(yield* usageAccess)) return yield* denyUsage;
     if (pendingAccountClears > 0) return;
     const now = yield* Clock.currentTimeMillis;
@@ -533,7 +532,13 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const stored = deferFailure && state.draft.status === "ready" ? state : checked;
       return [checked, stored === state ? Option.none() : Option.some(stored)];
     });
-    if (initialized !== undefined && next.draft.auth.status !== "unauthenticated") {
+    // A completed read republishes through this check. If the profile changed while it ran,
+    // the new account still needs its first read.
+    if (
+      initialized !== undefined &&
+      next.draft.auth.status !== "unauthenticated" &&
+      (accountChanged || !(yield* PublishingUsage))
+    ) {
       yield* refreshUsage(!accountChanged);
     }
     return yield* options.stampIdentity(next.draft);
@@ -817,14 +822,19 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       getSnapshot,
       // A revoked grant clears limits without a health check, which can hang. Each read launches
       // agy, so only a user's refresh skips the interval, and it joins a read already running.
-      refreshUsage: ({ fresh = false } = {}) =>
-        usageAccess.pipe(
-          Effect.flatMap((allowed) => {
-            if (!allowed && options.probeUsage && settings.enabled) return denyUsage;
-            if (fresh) lastUsageReadAt = undefined;
-            return managed.refreshUsage?.() ?? Effect.void;
-          }),
-        ),
+      refreshUsage: Effect.fn("AntigravityProvider.refreshUsageLimits")(function* (input?: {
+        readonly fresh?: boolean;
+      }) {
+        if (!settings.enabled || !options.probeUsage) return;
+        if (!(yield* usageAccess)) return yield* denyUsage;
+        if (!input?.fresh || usesCredentials) return yield* managed.refreshUsage?.() ?? Effect.void;
+        const { draft } = yield* SubscriptionRef.get(metadata);
+        if (draft.auth.status === "unauthenticated") return;
+        // The shared usage refresh skips missing or unsupported limits. A new sign-in can
+        // recover either, so a user refresh checks the current profile first.
+        lastUsageReadAt = undefined;
+        yield* managed.refresh;
+      }),
     } satisfies ManagedServerProvider,
     onSessionStarted,
     onConfigOptionsUpdated,
