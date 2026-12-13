@@ -61,7 +61,8 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { isProcessAlive } from "../serverRuntimeState.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import { processOwnerIsLive } from "../serverRuntimeState.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
@@ -344,6 +345,7 @@ function failureDetail(error: unknown): string {
 }
 
 const make = Effect.gen(function* () {
+  const processRunner = yield* ProcessRunner.make();
   const projects = yield* ProjectService.ProjectService;
   const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
@@ -1821,7 +1823,7 @@ const make = Effect.gen(function* () {
         (setup.setupOwner === null ||
           (setup.setupOwner.pid === setupOwner.pid
             ? setup.setupOwner.startedAt !== setupOwner.startedAt
-            : !isProcessAlive(setup.setupOwner.pid))) &&
+            : !(yield* processOwnerIsLive(processRunner, setup.setupOwner)))) &&
         (workspaceStrategy.type !== "root" || committedThread.worktreePath !== null);
       const shouldSchedule = runId !== null || !claimed.replayed || resumeSetup;
       if (shouldSchedule && (yield* reservePreparation(input.commandId))) {
