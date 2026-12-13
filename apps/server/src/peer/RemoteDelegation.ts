@@ -704,12 +704,16 @@ const make = Effect.gen(function* () {
     key?: string,
     reason?: string,
   ) {
-    const result = yield* forwarding.interruptThread(scope, remote.environmentId, {
-      threadId: remote.threadId,
-      runId,
-      ...(reason === undefined ? {} : { reason }),
-      ...(key === undefined ? {} : { clientRequestId: `${key}:${remote.threadId}` }),
-    });
+    const result = yield* forwarding.interruptThread(
+      { ...scope, linkedTaskStop: scope.linkedTaskStop ?? "run" },
+      remote.environmentId,
+      {
+        threadId: remote.threadId,
+        runId,
+        ...(reason === undefined ? {} : { reason }),
+        ...(key === undefined ? {} : { clientRequestId: `${key}:${remote.threadId}` }),
+      },
+    );
     if (result.status === "interrupt_requested") return;
     // Older peers report only the original run. A different active run could
     // be its continuation or unrelated work. Never guess which one to stop.
@@ -850,7 +854,7 @@ const make = Effect.gen(function* () {
       const ended = yield* stopRunThere(scope, remote, runId, key);
       if (ended !== undefined) return;
     } else if (cancelKey !== undefined && runId !== undefined) {
-      const ended = yield* stopRunThere({ ...scope, linkedTaskStop: true }, remote, runId, key);
+      const ended = yield* stopRunThere({ ...scope, linkedTaskStop: "thread" }, remote, runId, key);
       if (ended !== undefined) return;
     } else {
       yield* stopThere(scope, remote, key);
@@ -1371,7 +1375,7 @@ const make = Effect.gen(function* () {
         if (runId === undefined)
           return yield* stopThere(there, remote, key, reason).pipe(Effect.as(undefined));
         return yield* stopRunThere(
-          runAlone ? there : { ...there, linkedTaskStop: true },
+          { ...there, linkedTaskStop: runAlone ? "run" : "thread" },
           remote,
           runId,
           key,
